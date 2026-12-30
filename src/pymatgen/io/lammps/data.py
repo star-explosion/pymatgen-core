@@ -741,7 +741,7 @@ class LammpsData(MSONable):
         kw_pattern = r"|".join(itertools.chain(*SECTION_KEYWORDS.values()))
         # The first line is a free-form title and must not be mistaken for a section header
         section_marks = [idx for idx, line in enumerate(lines) if idx > 0 and re.search(kw_pattern, line)]
-        parts = np.split(lines, section_marks)
+        section_marks.append(len(lines))
 
         float_group = r"([0-9eE.+-]+)"
         header_pattern: dict[str, str] = {}
@@ -752,7 +752,7 @@ class LammpsData(MSONable):
 
         header: dict[str, Any] = {"counts": {}, "types": {}}
         bounds: dict[str, list[float]] = {}
-        for line in clean_lines(parts[0][1:]):  # skip the 1st line
+        for line in clean_lines(lines[1 : section_marks[0]]):  # skip the 1st line
             match = None
             key = None
             for key, val in header_pattern.items():  # noqa: B007
@@ -809,8 +809,8 @@ class LammpsData(MSONable):
         err_msg = "Bad LAMMPS data format where "
         body = {}
         seen_atoms = False
-        for part in parts[1:]:
-            name, df_section = parse_section(part)
+        for start, end in itertools.pairwise(section_marks):
+            name, df_section = parse_section(lines[start:end])
             if name == "Atoms":
                 seen_atoms = True
             if (
