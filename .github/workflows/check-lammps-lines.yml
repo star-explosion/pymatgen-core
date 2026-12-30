@@ -1,0 +1,205 @@
+name: Compare LAMMPS readers across section sizes and line widths
+on:
+  push:
+    branches: ['verify/lammps-reader-roundtrips-14dac43']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.13", "3.14"]
+    env:
+      PMG_TEST_FILES_DIR: ${{ github.workspace }}/test-files
+      MPLBACKEND: Agg
+      OMP_NUM_THREADS: 1
+      OPENBLAS_NUM_THREADS: 1
+      MKL_NUM_THREADS: 1
+      NUMEXPR_NUM_THREADS: 1
+      PYTHONHASHSEED: "37"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+        with:
+          python-version: ${{ matrix.python }}
+          enable-cache: false
+      - name: Verify parent, change and tag for setuptools-scm
+        id: install
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 14dac43f23e7af2d0cf3be058c89a676b7ff18cd
+          test "$(git rev-parse HEAD^^)" = 59e8cc3ab6a16d9f66418bf9f09e3252dd30f633
+          test "$(git diff --name-only HEAD^^ HEAD^)" = src/pymatgen/io/lammps/data.py
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/check-lammps-lines.yml
+          git diff --check HEAD^^ HEAD^
+          git diff HEAD^^ HEAD^
+          git fetch --no-tags https://github.com/materialsproject/pymatgen-core.git refs/tags/v2026.12.15:refs/tags/v2026.12.15
+          git merge-base --is-ancestor v2026.12.15 HEAD^^
+          git describe --tags --always
+          mkdir ../base_lammps
+          git archive HEAD^^:src/pymatgen/io/lammps | tar -x -C ../base_lammps
+          test -s ../base_lammps/CoeffsDataType.yaml
+          cmp ../base_lammps/CoeffsDataType.yaml src/pymatgen/io/lammps/CoeffsDataType.yaml
+          git show HEAD^^:src/pymatgen/io/lammps/data.py | cmp - ../base_lammps/data.py
+          grep -m1 'model name' /proc/cpuinfo
+          uv sync --locked
+          uv run --no-sync python -VV
+          git diff --exit-code -- src/pymatgen/io/lammps/data.py uv.lock
+          cat > ../compare_tables.py <<'PY'
+          import os, sys, time, re, resource, gzip, tracemalloc, gc
+          from statistics import median
+          from pathlib import Path
+
+          import numpy as np
+          import pandas as pd
+          import pymatgen.io.lammps.data as current
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("old_lammps", "../base_lammps/data.py")
+          original = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = original
+          spec.loader.exec_module(original)
+          src=Path('src/pymatgen/io/lammps/data.py').resolve()
+          assert Path(current.__file__).resolve()==src
+          assert 'np.split(lines' in Path(original.__file__).read_text() and 'np.split(lines' not in src.read_text()
+          print('VERSIONS', sys.version.split()[0],np.__version__, pd.__version__,current.__file__,flush=True)
+          load=[mod.LammpsData.from_file for mod in (original,current)]
+          root=Path('test-files/io/lammps')
+          samples={'data.peptide':'full','crambin.data':'full','ethane.data':'full','data.quartz':'atomic','virus.data':'angle','tatb.data':'charge','ec.data.gz':'full','fec.data.gz':'full','li.data':'full','li_minimal.data':'full'}
+          def equal(a,b):
+              assert a.atom_style==b.atom_style and a.box.bounds==b.box.bounds and a.box.tilt==b.box.tilt
+              for attr in ['atoms','velocities','masses','force_field','topology']:
+                  x,y=getattr(a,attr),getattr(b,attr)
+                  if x is None: assert y is None
+                  elif isinstance(x,dict):
+                      assert list(x)==list(y)
+                      for k in x:pd.testing.assert_frame_equal(x[k],y[k],check_exact=True)
+                  else:pd.testing.assert_frame_equal(x,y,check_exact=True)
+
+          def verify():
+              cases=rewrites=0
+              for label,style in samples.items():
+                  path=root/label
+                  raw=(gzip.open(path,'rt').read() if label.endswith('.gz') else path.read_text())
+                  variants=[path]
+                  for i,text in enumerate([raw.rstrip('\n'),raw.replace('\n','\r\n'),"Atoms Bonds "+("αβ "*72)+"\n"+raw.partition("\n")[2]]):
+                      alt=Path('../alternate'+str(i)+'.data.gz')
+                      with gzip.open(alt,'wb') as out:out.write(text.encode())
+                      variants.append(alt)
+                  for sort in [False,True]:
+                      for f in variants:
+                          a,b=[read(str(f),atom_style=style,sort_id=sort) for read in load]
+                          equal(a,b)
+                          cases+=1
+                          if f == path:
+                              assert a.get_str()==b.get_str()
+                              rewrites+=1
+                      print('FIXTURE',label,style,sort,len(a.atoms),len(raw.splitlines()),flush=True)
+              bad=0
+              for data in ['','just a title\n','Masses in title\n1 atoms\n','title\n1 atoms\nAtoms\n\n1 2\n','title\nBonds\n\n1 1 1 2\n','title\nMasses\n\n1 1.0\nAtoms\n\n','title\nMasses\n\n1 1.0\nAtoms\n\n1 2 3 4 5 6 7\n']:
+                  path=Path('../bad.data')
+                  path.write_text(data)
+                  out=[]
+                  for read in load:
+                      try:read(str(path))
+                      except Exception as exc:out.append((type(exc).__name__,str(exc)))
+                  assert len(out)==2 and out[0]==out[1],out
+                  bad+=1
+              print('MATCH',cases,'file comparisons,',rewrites,'serializations,',bad,'error types and messages',flush=True)
+
+          def generate():
+              for width in (20,200):
+                  path=Path('../synthetic-'+str(width)+'.data')
+                  with path.open('w') as f:
+                      f.write('Synthetic'.ljust(width,'x')+'\n\n100000 atoms\n1 atom types\n\n0 200 xlo xhi\n0 200 ylo yhi\n0 200 zlo zhi\n\nMasses\n\n1 12.01\n\nAtoms # full\n\n')
+                      for i in range(100000,0,-1):f.write(f'{i} {i} 1 0.0 {i%100}.0 {i//100%100}.0 {i//10000}.0\n')
+          def measure():
+              for label,path in [('protein',root/'crambin.data'),('peptide',root/'data.peptide'),('short-title',Path('../synthetic-20.data')),('long-title',Path('../synthetic-200.data'))]:
+                  count=100000 if label.endswith('title') else 642 if label=='protein' else 2004
+                  assert path.is_file()
+                  data=[[],[]]
+                  # A fresh, single-threaded fork for each read, excluding imports and process creation.
+                  for i in range(-2,10):
+                      for k in [(0,1),(1,0)][i%2]:
+                          r,w=os.pipe()
+                          child=os.fork()
+                          if not child:
+                              os.close(r)
+                              gc.collect()
+                              start=time.perf_counter_ns()
+                              obj=load[k](str(path))
+                              dt=(time.perf_counter_ns()-start)/1e6
+                              peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024
+                              assert len(obj.atoms)==count
+                              os.write(w,f'{dt} {peak}'.encode())
+                              os.close(w)
+                              os._exit(0)
+                          os.close(w)
+                          result=os.read(r,256)
+                          os.close(r)
+                          assert os.waitpid(child,0)[1]==0 and result
+                          if i>=0:data[k].append(list(map(float,result.split())))
+                  for col,metric in enumerate(['ms','peakRSS_MiB']):
+                      a,b=[[t[col] for t in times] for times in data]
+                      print('BENCH',label,metric,round(median(a),4),round(median(b),4),'paired_pct',round(median(100*(1-y/x)for x,y in zip(a,b)),3),'wins',sum(x>y for x,y in zip(a,b)),len(a),flush=True)
+                      print('RUNS',label,metric,a,b,flush=True)
+                  trac=[]
+                  for k in (0,1):
+                      peaks=[]
+                      for _ in range(3):
+                          r,w=os.pipe()
+                          child=os.fork()
+                          if not child:
+                              os.close(r)
+                              gc.collect()
+                              tracemalloc.start()
+                              obj=load[k](str(path))
+                              peak=tracemalloc.get_traced_memory()[1]
+                              assert len(obj.atoms)==count
+                              os.write(w,str(peak).encode())
+                              os.close(w)
+                              os._exit(0)
+                          os.close(w)
+                          result=os.read(r,256)
+                          os.close(r)
+                          assert os.waitpid(child,0)[1]==0 and result
+                          peaks.append(int(result))
+                      trac.append(median(peaks))
+                  print('TRACED',label,'peak bytes of three runs',*trac,flush=True)
+              for width in (20,200):
+                  path=Path('../synthetic-'+str(width)+'.data')
+                  for sort in (False,True):
+                      a,b=[read(str(path),sort_id=sort) for read in load]
+                      equal(a,b)
+                      assert len(b.atoms)==100000 and list(b.atoms.index)==(list(range(1,100001))if sort else list(range(100000,0,-1)))
+              print('MATCH synthetic 100000 atoms, both titles and sort orders', flush=True)
+
+          if sys.argv[1]=='bench':
+              generate()
+              measure()
+          else:
+              verify()
+          PY
+      - name: Exercise all affected tests
+        run: uv run --no-sync pytest tests/io/lammps -n 2
+      - name: Compare all input fixtures, widths, newlines, compression, ordering and errors
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: uv run --no-sync python -u ../compare_tables.py check
+      - name: Measure timing and peak allocations separately
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: uv run --no-sync python -u ../compare_tables.py bench
+      - name: Check formatting and lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python == '3.13' }}
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+      - name: Run project type checks
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.python == '3.13' }}
+        run: |
+          uv run --no-sync ty check --output-format github
+          uv run --no-sync pyright src
